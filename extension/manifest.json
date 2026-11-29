@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Download with DDM",
   "version": "1.0.0",
-  "description": "Send a link to an open Droothe Download Manager tab.",
+  "description": "Send links and videos to Droothe Download Manager.",
   "permissions": ["contextMenus"],
   "background": {
     "service_worker": "background.js"

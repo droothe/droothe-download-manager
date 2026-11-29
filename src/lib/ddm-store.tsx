@@ -26,6 +26,7 @@ import {
   setGlobalSpeedLimit,
   type DownloadMetadata,
   type DirectMedia,
+  type DownloadRequestHeaders,
   type EngineProgress,
 } from "./downloadEngine";
 import { useShareIntent } from "@/hooks/useShareIntent";
@@ -63,6 +64,7 @@ export interface DownloadItem {
   supportsRanges: boolean;
   prepared: boolean;
   mimeType?: string;
+  requestHeaders?: DownloadRequestHeaders;
   errorMessage?: string;
 }
 
@@ -94,8 +96,7 @@ export function appendRecentSpeedSamples(
   const safeSpeed = Number.isFinite(nextSpeed) ? Math.max(0, nextSpeed) : 0;
   const recent = samples.filter((sample) => now - sample.at <= windowMs);
   recent.push({ at: now, speed: safeSpeed });
-  const average =
-    recent.reduce((total, sample) => total + sample.speed, 0) / recent.length;
+  const average = recent.reduce((total, sample) => total + sample.speed, 0) / recent.length;
   return { average, samples: recent };
 }
 
@@ -155,7 +156,12 @@ interface DDMContextValue {
   settings: Settings;
   setSettings: (settings: Partial<Settings>) => void;
   t: (key: TranslationKey, values?: TranslationValues) => string;
-  add: (url: string, threads: number, path: string) => Promise<boolean>;
+  add: (
+    url: string,
+    threads: number,
+    path: string,
+    media?: Pick<DirectMedia, "name" | "mimeType" | "requestHeaders">,
+  ) => Promise<boolean>;
   pause: (id: string) => void;
   resume: (id: string) => void;
   cancel: (id: string) => void;
@@ -229,7 +235,11 @@ let idSequence = 0;
 const makeId = () =>
   `dl-${Date.now().toString(36)}-${globalThis.crypto?.randomUUID?.() ?? idSequence++}`;
 const getErrorMessage = (error: unknown) =>
-  error instanceof Error ? error.message : "The download failed for an unknown reason.";
+  error instanceof Error
+    ? error.message
+    : typeof error === "string" && error.trim()
+      ? error
+      : "The download failed for an unknown reason.";
 
 export function DDMProvider({ children }: { children: ReactNode }) {
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
@@ -244,7 +254,9 @@ export function DDMProvider({ children }: { children: ReactNode }) {
     (key: TranslationKey, values?: TranslationValues) => translate(settings.language, key, values),
     [settings.language],
   );
-  const externalDownloadHandler = useRef<((url: string) => void) | null>(null);
+  const externalDownloadHandler = useRef<
+    ((url: string, format?: "video" | "audio") => void) | null
+  >(null);
   const downloadsRef = useRef(downloads);
   downloadsRef.current = downloads;
   const starting = useRef(new Set<string>());
@@ -365,13 +377,13 @@ export function DDMProvider({ children }: { children: ReactNode }) {
           ),
         );
       }),
-      listenForExternalDownloads((url) => {
+      listenForExternalDownloads((url, format) => {
         const handler = externalDownloadHandler.current;
         if (!handler) {
           console.error("Received an external download before the download handler was ready.");
           return;
         }
-        handler(url);
+        handler(url, format);
       }),
     ])
       .then(([stopProgress, stopExternal]) => {
@@ -423,17 +435,22 @@ export function DDMProvider({ children }: { children: ReactNode }) {
   }, [downloads, settings.maxConcurrent, updateDownload]);
 
   const add = useCallback(
-    async (url: string, threads: number, path: string): Promise<boolean> => {
+    async (
+      url: string,
+      threads: number,
+      path: string,
+      media?: Pick<DirectMedia, "name" | "mimeType" | "requestHeaders">,
+    ): Promise<boolean> => {
       let targetPath: string | undefined;
       if (settings.askWhereToSave && isTauriRuntime() && !isAndroidTauriRuntime()) {
         const directory = path.trim() || (await getDefaultDownloadDirectory());
-        const defaultPath = joinDownloadPath(directory, fileNameFromUrl(url));
+        const defaultPath = joinDownloadPath(directory, media?.name ?? fileNameFromUrl(url));
         targetPath = (await chooseDownloadTarget(defaultPath)) ?? undefined;
         if (!targetPath) return false;
       }
 
       const id = makeId();
-      const initialName = fileNameFromUrl(url);
+      const initialName = media?.name ?? fileNameFromUrl(url);
       const item: DownloadItem = {
         id,
         name: initialName,
@@ -446,23 +463,31 @@ export function DDMProvider({ children }: { children: ReactNode }) {
         speed: 0,
         path,
         ...(targetPath ? { targetPath } : {}),
+        ...(media?.requestHeaders ? { requestHeaders: media.requestHeaders } : {}),
+        ...(media?.mimeType ? { mimeType: media.mimeType } : {}),
         supportsRanges: false,
         prepared: false,
       };
       setDownloads((items) => [item, ...items]);
 
-      void probeDownload(url, threads)
+      const probe = media?.requestHeaders
+        ? probeDownload(url, threads, media.requestHeaders)
+        : probeDownload(url, threads);
+      void probe
         .then((metadata) => {
           const segments = createThreadSegments(
             metadata.size,
             metadata.supportsRanges ? threads : 1,
           );
-          const name = targetPath?.split(/[\\/]/).filter(Boolean).pop() ?? metadata.name;
+          const name =
+            targetPath?.split(/[\\/]/).filter(Boolean).pop() ?? media?.name ?? metadata.name;
           updateDownload(id, {
             name,
             size: metadata.size,
             supportsRanges: metadata.supportsRanges,
-            ...(metadata.mimeType ? { mimeType: metadata.mimeType } : {}),
+            ...(media?.mimeType || metadata.mimeType
+              ? { mimeType: media?.mimeType ?? metadata.mimeType }
+              : {}),
             chunks: segments,
             prepared: true,
             category: detectCategory(name),
@@ -476,7 +501,22 @@ export function DDMProvider({ children }: { children: ReactNode }) {
     [settings.askWhereToSave, updateDownload],
   );
   useEffect(() => {
-    externalDownloadHandler.current = (url) => {
+    externalDownloadHandler.current = (url, format) => {
+      if (format) {
+        void extractMediaUrl(url, format)
+          .then((media) =>
+            add(media.url, settings.defaultThreads, settings.defaultDir, {
+              name: media.name,
+              mimeType: media.mimeType,
+              requestHeaders: media.requestHeaders,
+            }),
+          )
+          .catch((error: unknown) =>
+            console.error("Could not resolve the external video download.", error),
+          );
+        return;
+      }
+
       void add(url, settings.defaultThreads, settings.defaultDir).catch((error: unknown) =>
         console.error("Could not start the external download.", error),
       );

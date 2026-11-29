@@ -3,7 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DDMProvider, useDDM } from "@/lib/ddm-store";
 
 const engine = vi.hoisted(() => ({
-  externalDownloadListener: null as ((url: string) => void) | null,
+  externalDownloadListener: null as
+    | ((url: string, format?: "video" | "audio") => void)
+    | null,
+  extractMediaUrl: vi.fn(),
   probeDownload: vi.fn(),
   chooseDownloadTarget: vi.fn(),
   getDefaultDownloadDirectory: vi.fn(),
@@ -13,11 +16,13 @@ const engine = vi.hoisted(() => ({
 vi.mock("@/lib/downloadEngine", () => ({
   cancelDownload: vi.fn(),
   chooseDownloadTarget: engine.chooseDownloadTarget,
-  extractMediaUrl: vi.fn(),
+  extractMediaUrl: engine.extractMediaUrl,
   getDefaultDownloadDirectory: engine.getDefaultDownloadDirectory,
   isAndroidTauriRuntime: () => false,
   isTauriRuntime: engine.isTauriRuntime,
-  listenForExternalDownloads: async (listener: (url: string) => void) => {
+  listenForExternalDownloads: async (
+    listener: (url: string, format?: "video" | "audio") => void,
+  ) => {
     engine.externalDownloadListener = listener;
     return () => {};
   },
@@ -34,6 +39,7 @@ vi.mock("@/lib/downloadEngine", () => ({
 describe("external downloads", () => {
   afterEach(() => {
     engine.externalDownloadListener = null;
+    engine.extractMediaUrl.mockReset();
     engine.probeDownload.mockReset();
     engine.chooseDownloadTarget.mockReset();
     engine.getDefaultDownloadDirectory.mockReset();
@@ -59,6 +65,41 @@ describe("external downloads", () => {
     act(() => engine.externalDownloadListener?.(url));
 
     await waitFor(() => expect(engine.probeDownload).toHaveBeenCalledWith(url, 8));
+  });
+
+  it("resolves video URLs received from the browser extension", async () => {
+    const pageUrl = "https://example.com/watch";
+    const mediaUrl = "https://cdn.example.com/video.mp4";
+    engine.extractMediaUrl.mockResolvedValue({
+      url: mediaUrl,
+      name: "video.mp4",
+      mimeType: "video/mp4",
+      requestHeaders: { referer: pageUrl },
+    });
+    engine.probeDownload.mockResolvedValue({
+      name: "video.mp4",
+      mimeType: "video/mp4",
+      size: 2048,
+      supportsRanges: true,
+    });
+
+    render(
+      <DDMProvider>
+        <div />
+      </DDMProvider>,
+    );
+
+    await waitFor(() => expect(engine.externalDownloadListener).toBeTypeOf("function"));
+    act(() => engine.externalDownloadListener?.(pageUrl, "video"));
+
+    await waitFor(() =>
+      expect(engine.extractMediaUrl).toHaveBeenCalledWith(pageUrl, "video"),
+    );
+    await waitFor(() =>
+      expect(engine.probeDownload).toHaveBeenCalledWith(mediaUrl, 8, {
+        referer: pageUrl,
+      }),
+    );
   });
 
   it("persists the selected folder and ask-before-save setting", async () => {

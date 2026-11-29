@@ -21,7 +21,10 @@
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return;
 
-    window.postMessage({ type: "ddm:add-download", url: url.href }, "*");
+    window.postMessage(
+      { type: "ddm:add-download", url: url.href, format: message.format },
+      "*",
+    );
     sendResponse({ delivered: true });
   });
 })();

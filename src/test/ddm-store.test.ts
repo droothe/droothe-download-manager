@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { appendRecentSpeedSamples, createThreadSegments } from "@/lib/ddm-store";
 import { extractSharedUrl } from "@/hooks/useShareIntent";
-import { extractDownloadUrlFromDeepLink, isTauriRuntime } from "@/lib/downloadEngine";
+import {
+  extractDownloadFormatFromDeepLink,
+  extractDownloadUrlFromDeepLink,
+  isTauriRuntime,
+} from "@/lib/downloadEngine";
 
 describe("isTauriRuntime", () => {
   it("uses Tauri's official runtime marker", () => {
@@ -60,6 +64,22 @@ describe("createThreadSegments", () => {
       expect(() =>
         extractDownloadUrlFromDeepLink("ddm://download?url=file%3A%2F%2F%2Ffile.zip"),
       ).toThrow("Only HTTP and HTTPS");
+    });
+
+    it("extracts an optional video or audio format", () => {
+      expect(
+        extractDownloadFormatFromDeepLink(
+          "ddm://download?url=https%3A%2F%2Fexample.com%2Fwatch&format=video",
+        ),
+      ).toBe("video");
+      expect(
+        extractDownloadFormatFromDeepLink(
+          "ddm://download?url=https%3A%2F%2Fexample.com%2Faudio&format=audio",
+        ),
+      ).toBe("audio");
+      expect(extractDownloadFormatFromDeepLink("ddm://download?url=https%3A%2F%2Fx.test")).toBe(
+        undefined,
+      );
     });
   });
 
