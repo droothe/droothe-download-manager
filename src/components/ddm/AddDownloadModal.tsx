@@ -256,14 +256,24 @@ export function AddDownloadModal({
               setIsAdding(true);
               setAddError("");
               try {
-                const added = await add(
-                  sharedMedia?.url ?? url.trim(),
-                  threads,
-                  isAndroid ? path.trim() : path.trim() || settings.defaultDir,
-                );
+                const downloadUrl = sharedMedia?.url ?? url.trim();
+                const downloadPath = isAndroid ? path.trim() : path.trim() || settings.defaultDir;
+                const added = sharedMedia
+                  ? await add(downloadUrl, threads, downloadPath, {
+                      name: sharedMedia.name,
+                      mimeType: sharedMedia.mimeType,
+                      requestHeaders: sharedMedia.requestHeaders,
+                    })
+                  : await add(downloadUrl, threads, downloadPath);
                 if (added) onClose();
               } catch (error) {
-                setAddError(error instanceof Error ? error.message : t("couldNotStartDownload"));
+                setAddError(
+                  error instanceof Error
+                    ? error.message
+                    : typeof error === "string" && error.trim()
+                      ? error
+                      : t("couldNotStartDownload"),
+                );
               } finally {
                 setIsAdding(false);
               }

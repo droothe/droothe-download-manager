@@ -6,8 +6,21 @@ filter into the launcher activity, set `singleTask`, and install the native plug
 `src-tauri/android/plugin`. The script is idempotent and preserves the generated activity's other
 manifest attributes, including `android:exported`.
 
-The `Android APK` GitHub Actions workflow performs those steps and uploads an arm64 APK artifact.
-Download it from the workflow run's **Artifacts** section.
+## USB live debugging
+
+The Tauri Vite server listens on port `1420` and the Android WebView connects through loopback.
+For a USB-connected device, run:
+
+```powershell
+adb reverse tcp:1420 tcp:1420
+cargo tauri android dev --host 127.0.0.1
+```
+
+On Windows, enable Developer Mode so Tauri can link the compiled Rust library into the Android
+project's `jniLibs` directory.
+
+The `Android APK` GitHub Actions workflow performs the project generation and manifest preparation
+steps, then uploads an arm64 APK artifact. Download it from the workflow run's **Artifacts** section.
 
 On Android 10 and newer, completed downloads are copied from app-private storage into scoped
 MediaStore collections without requesting broad storage permissions:
