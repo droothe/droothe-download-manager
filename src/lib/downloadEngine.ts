@@ -14,7 +14,10 @@ export interface DirectMedia {
   url: string;
   name: string;
   mimeType: string;
+  requestHeaders: Record<string, string>;
 }
+
+export type DownloadRequestHeaders = Record<string, string>;
 
 export interface EngineProgress {
   id: string;
@@ -31,7 +34,7 @@ export interface PublishedDownload {
 }
 
 type ProgressListener = (event: EngineProgress) => void;
-type ExternalDownloadListener = (url: string) => void;
+type ExternalDownloadListener = (url: string, format?: "video" | "audio") => void;
 
 interface TauriBridge {
   core?: {
@@ -83,7 +86,9 @@ export function isTauriRuntime(): boolean {
 }
 
 export function isAndroidTauriRuntime(): boolean {
-  return isTauriRuntime() && typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+  return (
+    isTauriRuntime() && typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent)
+  );
 }
 
 export async function readClipboardText(): Promise<string> {
@@ -164,6 +169,19 @@ export function extractDownloadUrlFromDeepLink(value: string): string {
   return validateUrl(downloadUrl).href;
 }
 
+export function extractDownloadFormatFromDeepLink(
+  value: string,
+): "video" | "audio" | undefined {
+  let deepLink: URL;
+  try {
+    deepLink = new URL(value);
+  } catch {
+    return undefined;
+  }
+  const format = deepLink.searchParams.get("format");
+  return format === "video" || format === "audio" ? format : undefined;
+}
+
 function parseSize(value: string | null): number | undefined {
   if (!value || !/^\d+$/.test(value)) return undefined;
   const size = Number(value);
@@ -189,16 +207,19 @@ function responseName(response: Response, url: string): string {
   return plain ?? fileNameFromUrl(url);
 }
 
-export async function extractMediaUrl(url: string): Promise<DirectMedia> {
+export async function extractMediaUrl(
+  url: string,
+  format?: "video" | "audio",
+): Promise<DirectMedia> {
   validateUrl(url);
   if (isTauriRuntime()) {
-    return invoke<DirectMedia>("extract_media_url", { url });
+    return invoke<DirectMedia>("extract_media_url", { url, format });
   }
 
   const parsed = new URL(url);
   if (isSocialPageHost(parsed.hostname)) {
     throw new Error(
-      "Social-media page extraction is not supported. Share a direct media URL that you own or are authorized to download.",
+      "Platform-page extraction requires the native app. Open a public link in DDM or provide a direct media URL you are authorized to download.",
     );
   }
 
@@ -223,29 +244,37 @@ export async function extractMediaUrl(url: string): Promise<DirectMedia> {
   if (!mimeType.startsWith("video/") && !mimeType.startsWith("audio/")) {
     throw new Error("The shared link is not a direct audio or video file.");
   }
-  return { url: response.url || parsed.href, name, mimeType };
+  if (
+    (format === "video" && mimeType !== "video/mp4") ||
+    (format === "audio" && !["audio/mpeg", "audio/mp3", "audio/mp4"].includes(mimeType))
+  ) {
+    throw new Error(`The direct media link is not a ${format} stream.`);
+  }
+  return { url: response.url || parsed.href, name, mimeType, requestHeaders: {} };
 }
 
 function isSocialPageHost(host: string): boolean {
   const normalized = host.toLowerCase().replace(/^www\./, "");
-  return [
-    "instagram.com",
-    "tiktok.com",
-    "youtube.com",
-    "youtu.be",
-    "x.com",
-    "twitter.com",
-  ].some((domain) => normalized === domain || normalized.endsWith(`.${domain}`));
+  return ["instagram.com", "tiktok.com", "youtube.com", "youtu.be", "x.com", "twitter.com"].some(
+    (domain) => normalized === domain || normalized.endsWith(`.${domain}`),
+  );
 }
 
-export async function probeDownload(url: string, threads: number): Promise<DownloadMetadata> {
+export async function probeDownload(
+  url: string,
+  threads: number,
+  requestHeaders?: DownloadRequestHeaders,
+): Promise<DownloadMetadata> {
   validateUrl(url);
   if (!Number.isInteger(threads) || threads < 1 || threads > 16) {
     throw new Error("Thread count must be between 1 and 16.");
   }
 
   if (isTauriRuntime()) {
-    const metadata = await invoke<DownloadMetadata>("check_url_headers", { url });
+    const metadata = await invoke<DownloadMetadata>("check_url_headers", {
+      url,
+      requestHeaders: requestHeaders ?? {},
+    });
     if (!metadata || !Number.isSafeInteger(metadata.size) || metadata.size <= 0) {
       throw new Error("The native download service returned invalid file metadata.");
     }
@@ -325,6 +354,7 @@ export async function startDownload(item: DownloadItem): Promise<void> {
       threadCount: item.threads,
       downloadId: item.id,
       speedLimitBytesPerSecond,
+      requestHeaders: item.requestHeaders ?? {},
     });
     return;
   }
@@ -656,18 +686,21 @@ export async function listenForProgress(listener: ProgressListener): Promise<() 
 export async function listenForExternalDownloads(
   listener: ExternalDownloadListener,
 ): Promise<() => void> {
-  const handleUrl = (value: unknown) => {
+  const handleUrl = (value: unknown, format?: "video" | "audio") => {
     if (typeof value !== "string") return;
     try {
       const parsed = validateUrl(value);
-      listener(parsed.href);
+      listener(parsed.href, format);
     } catch (error) {
       console.warn("Ignored invalid external download URL.", error);
     }
   };
   const handleDeepLink = (value: string) => {
     try {
-      handleUrl(extractDownloadUrlFromDeepLink(value));
+      handleUrl(
+        extractDownloadUrlFromDeepLink(value),
+        extractDownloadFormatFromDeepLink(value),
+      );
     } catch (error) {
       console.warn("Ignored invalid DDM deep link.", error);
     }
@@ -680,11 +713,20 @@ export async function listenForExternalDownloads(
       event.data["type"] !== "ddm:add-download"
     )
       return;
-    handleUrl(event.data["url"]);
+    const format =
+      event.data["format"] === "video" || event.data["format"] === "audio"
+        ? event.data["format"]
+        : undefined;
+    handleUrl(event.data["url"], format);
   };
   const onCustomEvent = (event: Event) => {
     if (event instanceof CustomEvent) {
-      handleUrl(isRecord(event.detail) ? event.detail["url"] : event.detail);
+      const detail = isRecord(event.detail) ? event.detail : { url: event.detail };
+      const format =
+        detail["format"] === "video" || detail["format"] === "audio"
+          ? detail["format"]
+          : undefined;
+      handleUrl(detail["url"], format);
     }
   };
 
@@ -697,9 +739,13 @@ export async function listenForExternalDownloads(
   let unlistenDeepLink: (() => void) | undefined;
   if (isTauriRuntime() && window.__TAURI__?.event?.listen) {
     try {
-      unlistenTauri = await window.__TAURI__.event.listen<{ url: string }>(
+      unlistenTauri = await window.__TAURI__.event.listen<{
+        url: string;
+        format?: "video" | "audio";
+      }>(
         "external-download-request",
-        ({ payload }) => handleUrl(payload["url"]),
+        ({ payload }) =>
+          handleUrl(payload["url"], payload["format"]),
       );
       if (!isAndroidTauriRuntime() && window.__TAURI__?.deepLink) {
         unlistenDeepLink = await window.__TAURI__.deepLink.onOpenUrl((urls) =>
