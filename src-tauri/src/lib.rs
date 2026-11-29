@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use reqwest::{
     header::{self, HeaderValue},
-    Client, Response, StatusCode,
+    Client, RequestBuilder, Response, StatusCode,
 };
 use serde::Serialize;
 use tauri::Manager;
@@ -29,6 +29,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
+
+mod media_extractor;
 
 const PROGRESS_EVENT: &str = "download-progress";
 
@@ -72,14 +74,6 @@ fn resolve_download_destination(value: &str, app: &tauri::AppHandle) -> Result<P
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DirectMedia {
-    url: String,
-    name: String,
-    mime_type: String,
-}
-
 #[derive(Clone)]
 struct DownloadControl {
     cancel: CancellationToken,
@@ -90,32 +84,29 @@ struct DownloadControl {
 #[tauri::command]
 async fn extract_media_url(
     url: String,
+    format: Option<String>,
     manager: State<'_, DownloadManager>,
-) -> Result<DirectMedia, String> {
+) -> Result<media_extractor::ResolvedMedia, String> {
     let parsed = validated_url(&url)?;
-    if is_social_platform_host(parsed.host_str().unwrap_or_default()) {
-        return Err(
-            "Social-platform page extraction is not supported. Provide a direct media URL you are authorized to download."
-                .to_owned(),
-        );
+    let kind = media_extractor::RequestedMediaKind::parse(format.as_deref())?;
+    if media_extractor::is_supported_platform_url(&parsed) {
+        let media = media_extractor::resolve_public_media(&manager.client, &url, kind).await?;
+        return probe_resolved_media(&manager.client, media, kind).await;
     }
 
-    let response = manager
-        .client
-        .head(parsed.clone())
-        .send()
-        .await
-        .map_err(|error| format!("Could not inspect the shared media URL: {error}"))?;
+    let response = match manager.client.head(parsed.clone()).send().await {
+        Ok(response) => response,
+        Err(_) => {
+            let media =
+                media_extractor::resolve_public_page_media(&manager.client, &url, kind).await?;
+            return probe_resolved_media(&manager.client, media, kind).await;
+        }
+    };
     if !response.status().is_success() {
-        return Err(format!(
-            "The media server rejected the preview request (HTTP {}).",
-            response.status()
-        ));
+        let media = media_extractor::resolve_public_page_media(&manager.client, &url, kind).await?;
+        return probe_resolved_media(&manager.client, media, kind).await;
     }
     let final_url = response.url().clone();
-    if is_social_platform_host(final_url.host_str().unwrap_or_default()) {
-        return Err("Redirected social-platform pages cannot be extracted.".to_owned());
-    }
     let mime_type = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -127,7 +118,10 @@ async fn extract_media_url(
         .trim()
         .to_ascii_lowercase();
     if mime_type == "text/html" || mime_type == "application/xhtml+xml" {
-        return Err("The shared link is a web page, not a direct media file.".to_owned());
+        let media =
+            media_extractor::resolve_public_page_media(&manager.client, final_url.as_str(), kind)
+                .await?;
+        return probe_resolved_media(&manager.client, media, kind).await;
     }
 
     let metadata = probe_url(&manager.client, final_url.as_str()).await?;
@@ -145,10 +139,87 @@ async fn extract_media_url(
         return Err("The shared URL does not point to a direct audio or video file.".to_owned());
     }
 
-    Ok(DirectMedia {
+    if let Some(format) = format.as_deref() {
+        let is_video = mime_type.starts_with("video/");
+        let is_audio = mime_type.starts_with("audio/");
+        if (kind == media_extractor::RequestedMediaKind::Video && !is_video)
+            || (kind == media_extractor::RequestedMediaKind::Audio && !is_audio)
+        {
+            return Err(format!("The direct media link is not a {format} stream."));
+        }
+    }
+
+    Ok(media_extractor::ResolvedMedia {
         url: final_url.to_string(),
         name: metadata.name,
         mime_type,
+        request_headers: HashMap::new(),
+    })
+}
+
+async fn probe_resolved_media(
+    client: &Client,
+    media: media_extractor::ResolvedMedia,
+    kind: media_extractor::RequestedMediaKind,
+) -> Result<media_extractor::ResolvedMedia, String> {
+    let request_headers = validate_media_request_headers(media.request_headers)?;
+    let metadata = probe_url_with_headers(client, &media.url, &request_headers).await?;
+    let mime_type = metadata
+        .mime_type
+        .as_deref()
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let extension = metadata
+        .extension
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let resolved_mime_type = match kind {
+        media_extractor::RequestedMediaKind::Video
+            if mime_type == "video/mp4" || extension == "mp4" =>
+        {
+            "video/mp4"
+        }
+        media_extractor::RequestedMediaKind::Audio
+            if matches!(mime_type.as_str(), "audio/mpeg" | "audio/mp3") || extension == "mp3" =>
+        {
+            "audio/mpeg"
+        }
+        media_extractor::RequestedMediaKind::Audio
+            if mime_type == "audio/mp4" || extension == "m4a" =>
+        {
+            "audio/mp4"
+        }
+        _ => {
+            return Err(match kind {
+                media_extractor::RequestedMediaKind::Video => {
+                    "The resolved URL is not a directly playable MP4 stream.".to_owned()
+                }
+                media_extractor::RequestedMediaKind::Audio => {
+                    "The resolved URL is not a directly playable MP3 or M4A stream.".to_owned()
+                }
+            });
+        }
+    };
+    let extension = match resolved_mime_type {
+        "video/mp4" => "mp4",
+        "audio/mpeg" => "mp3",
+        _ => "m4a",
+    };
+    let name = media
+        .name
+        .rsplit_once('.')
+        .map(|(stem, _)| format!("{stem}.{extension}"))
+        .unwrap_or_else(|| format!("download.{extension}"));
+    Ok(media_extractor::ResolvedMedia {
+        name,
+        mime_type: resolved_mime_type.to_owned(),
+        request_headers,
+        ..media
     })
 }
 
@@ -275,9 +346,11 @@ impl DownloadManager {
 #[tauri::command]
 async fn check_url_headers(
     url: String,
+    request_headers: Option<HashMap<String, String>>,
     manager: State<'_, DownloadManager>,
 ) -> Result<DownloadMetadata, String> {
-    probe_url(&manager.client, &url).await
+    let request_headers = validate_media_request_headers(request_headers.unwrap_or_default())?;
+    probe_url_with_headers(&manager.client, &url, &request_headers).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -290,6 +363,7 @@ async fn start_download(
     thread_count: u8,
     download_id: String,
     speed_limit_bytes_per_second: u64,
+    request_headers: Option<HashMap<String, String>>,
 ) -> Result<(), String> {
     if !(1..=16).contains(&thread_count) {
         return Err("Thread count must be between 1 and 16.".to_owned());
@@ -326,7 +400,8 @@ async fn start_download(
         return Err("A destination directory is required.".to_owned());
     }
 
-    let mut metadata = probe_url(&manager.client, &url).await?;
+    let request_headers = validate_media_request_headers(request_headers.unwrap_or_default())?;
+    let mut metadata = probe_url_with_headers(&manager.client, &url, &request_headers).await?;
     if let Some((_, _, name)) = &selected_target {
         metadata.name = name.clone();
     }
@@ -369,6 +444,7 @@ async fn start_download(
             &download_id,
             &url,
             &metadata,
+            request_headers,
             segments,
             part_paths.clone(),
             &file_path,
@@ -504,8 +580,52 @@ fn basic_progress(
 }
 
 async fn probe_url(client: &Client, raw_url: &str) -> Result<DownloadMetadata, String> {
+    probe_url_with_headers(client, raw_url, &HashMap::new()).await
+}
+
+fn validate_media_request_headers(
+    request_headers: HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    let mut validated = HashMap::new();
+    for (name, value) in request_headers {
+        let name = name.to_ascii_lowercase();
+        if !matches!(name.as_str(), "referer" | "user-agent") {
+            return Err(format!(
+                "The media resolver returned an unsupported header: {name}."
+            ));
+        }
+        HeaderValue::from_str(&value).map_err(|error| {
+            format!("The media resolver returned an invalid {name} header: {error}")
+        })?;
+        validated.insert(name, value);
+    }
+    Ok(validated)
+}
+
+fn apply_media_request_headers(
+    mut request: RequestBuilder,
+    request_headers: &HashMap<String, String>,
+) -> Result<RequestBuilder, String> {
+    for (name, value) in request_headers {
+        let value = HeaderValue::from_str(value)
+            .map_err(|error| format!("Invalid media request header {name}: {error}"))?;
+        request = match name.as_str() {
+            "referer" => request.header(header::REFERER, value),
+            "user-agent" => request.header(header::USER_AGENT, value),
+            _ => return Err(format!("Unsupported media request header: {name}.")),
+        };
+    }
+    Ok(request)
+}
+
+async fn probe_url_with_headers(
+    client: &Client,
+    raw_url: &str,
+    request_headers: &HashMap<String, String>,
+) -> Result<DownloadMetadata, String> {
     let url = validated_url(raw_url)?;
-    let head = client.head(url.clone()).send().await.ok();
+    let head_request = apply_media_request_headers(client.head(url.clone()), request_headers)?;
+    let head = head_request.send().await.ok();
     let head_name = head
         .as_ref()
         .map(|response| response_name(response, &url))
@@ -520,8 +640,8 @@ async fn probe_url(client: &Client, raw_url: &str) -> Result<DownloadMetadata, S
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("bytes"));
 
-    let response = client
-        .get(url.clone())
+    let response_request = apply_media_request_headers(client.get(url.clone()), request_headers)?;
+    let response = response_request
         .header(header::RANGE, "bytes=0-0")
         .send()
         .await
@@ -600,20 +720,6 @@ fn validated_url(value: &str) -> Result<Url, String> {
         return Err("URLs containing embedded credentials are not supported.".to_owned());
     }
     Ok(url)
-}
-
-fn is_social_platform_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    [
-        "instagram.com",
-        "tiktok.com",
-        "youtube.com",
-        "youtu.be",
-        "x.com",
-        "twitter.com",
-    ]
-    .iter()
-    .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
 fn resolve_destination(value: &str) -> Result<PathBuf, String> {
@@ -715,6 +821,7 @@ async fn run_download(
     id: &str,
     url: &str,
     metadata: &DownloadMetadata,
+    request_headers: HashMap<String, String>,
     segments: Vec<ThreadSegment>,
     part_paths: Vec<PathBuf>,
     file_path: &Path,
@@ -745,6 +852,7 @@ async fn run_download(
         let url = url.to_owned();
         let id = id.to_owned();
         let metadata = metadata.clone();
+        let request_headers = request_headers.clone();
         let part_path = part_paths[index].clone();
         let control = control.clone();
         let all_segments = segments.clone();
@@ -756,6 +864,7 @@ async fn run_download(
                 &id,
                 &url,
                 &metadata,
+                request_headers,
                 segment,
                 part_path,
                 all_segments,
@@ -827,6 +936,7 @@ async fn download_segment(
     id: &str,
     url: &str,
     metadata: &DownloadMetadata,
+    request_headers: HashMap<String, String>,
     mut segment: ThreadSegment,
     part_path: PathBuf,
     all_segments: Vec<ThreadSegment>,
@@ -864,7 +974,7 @@ async fn download_segment(
         }
 
         let range_start = segment.start + segment.done;
-        let mut request = client.get(url);
+        let mut request = apply_media_request_headers(client.get(url), &request_headers)?;
         if metadata.supports_ranges {
             let range = HeaderValue::from_str(&format!("bytes={range_start}-{}", segment.end))
                 .map_err(|error| format!("Invalid HTTP byte range: {error}"))?;
@@ -1145,7 +1255,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{safe_file_name, split_ranges};
+    use super::{safe_file_name, split_ranges, validate_media_request_headers};
+    use std::collections::HashMap;
 
     #[test]
     fn splits_ranges_without_gaps_or_overlap() {
@@ -1170,5 +1281,20 @@ mod tests {
     fn sanitizes_download_names() {
         assert_eq!(safe_file_name("../../file.zip"), "file.zip");
         assert_eq!(safe_file_name(".."), "download.bin");
+    }
+
+    #[test]
+    fn only_allows_referer_and_user_agent_for_extracted_streams() {
+        let allowed = HashMap::from([("Referer".to_owned(), "https://example.com".to_owned())]);
+        assert_eq!(
+            validate_media_request_headers(allowed)
+                .expect("referer should be allowed")
+                .get("referer")
+                .map(String::as_str),
+            Some("https://example.com")
+        );
+
+        let forbidden = HashMap::from([("Cookie".to_owned(), "session=secret".to_owned())]);
+        assert!(validate_media_request_headers(forbidden).is_err());
     }
 }

@@ -4,8 +4,10 @@ import { Pause, Play } from "lucide-react";
 import { AppHeader } from "@/components/ddm/AppHeader";
 import { AddDownloadModal } from "@/components/ddm/AddDownloadModal";
 import { DownloadRow } from "@/components/ddm/DownloadRow";
+import { MobileDashboard } from "@/components/ddm/MobileDashboard";
 import { useDDM, type Status } from "@/lib/ddm-store";
 import type { TranslationKey } from "@/lib/i18n";
+import { isAndroidTauriRuntime } from "@/lib/downloadEngine";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -34,6 +36,11 @@ const FILTERS: { key: "all" | Status; label: TranslationKey }[] = [
 ];
 
 function Dashboard() {
+  if (isAndroidTauriRuntime()) return <MobileDashboard />;
+  return <DesktopDashboard />;
+}
+
+function DesktopDashboard() {
   const { downloads, pauseAll, resumeAll, externalUrl, clearExternalUrl, t } = useDDM();
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState<"all" | Status>("all");

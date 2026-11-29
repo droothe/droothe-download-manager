@@ -1,6 +1,6 @@
 [package]
 name = "droothe-download-manager"
-version = "0.1.0"
+version = "0.1.1"
 description = "Droothe Download Manager desktop application"
 authors = ["Droothe"]
 edition = "2021"
@@ -23,6 +23,7 @@ tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-deep-link = "2"
 tauri-plugin-notification = "2"
+tafas = "0.5.0"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 url = "2"
